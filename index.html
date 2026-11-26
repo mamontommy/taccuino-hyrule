@@ -621,6 +621,8 @@ button.tcard:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
 .modal-back{position:fixed;inset:0;z-index:60;background:rgb(8 12 10/.72);display:grid;place-items:center;padding:24px 16px;overflow-y:auto}
 .modal{background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px;max-width:720px;width:100%;padding:22px;display:grid;gap:14px;box-shadow:0 20px 60px rgb(0 0 0/.45);animation:pop .25s ease-out}
 .modal.handout h2{font-size:1.8rem}
+.modal.imp-modal{max-width:940px}.imp-group{display:grid}.imp-row{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)}.imp-row>input{margin-top:9px}
+.imp-main{flex:1;min-width:0;display:grid;gap:4px}.imp-name{flex:1 1 240px;min-width:0;padding:4px 8px}.imp-sub{font-size:.82rem}.imp-row .planes{flex-wrap:wrap;gap:6px}.imp-row .planes button{padding:3px 10px;font-size:.8rem}
 .ho-img{width:100%;max-height:60vh;object-fit:contain;border-radius:8px;background:var(--sunk)}
 .ho-body,.jr-body{white-space:pre-wrap;line-height:1.6;max-width:68ch}
 .ho-grid,.cx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
@@ -3798,6 +3800,10 @@ function HandoutsTab({sb, me, handouts, members, urls, onOpen, reload}){
   const [editing, setEditing] = useState(null); const [busy, setBusy] = useState(false); const [err, setErr] = useState("");
   const [announce, setAnnounce] = useState(true); const [confirmDel, setConfirmDel] = useState(null);
   const names = Object.fromEntries(members.map(m=>[m.user_id, m.name]));
+  /* bozze arrivate da "Importa dalla cartella": per chi e quando rivelarle (solo il master) */
+  const [imp, setImp] = useState({});
+  useEffect(()=>{ if (!M) return; sb.from("imported_files").select("target,info").eq("kind","handout")
+    .then(({data, error})=>{ if (!error && data) setImp(Object.fromEntries(data.map(r=>[String(r.target), r.info||{}]))); }); },[M, handouts.length]);
   const list = [...handouts].sort((a,b)=> (b.revealed_at||b.created_at).localeCompare(a.revealed_at||a.created_at));
   const F = useMarkFilter("handout", {id:"ho-q", placeholder:"Cerca negli handout…"}); const [hst, setHst] = useState("tutti");
   const mctx = useContext(MarksCtx);
@@ -3839,6 +3845,7 @@ function HandoutsTab({sb, me, handouts, members, urls, onOpen, reload}){
         <div className="eyebrow">${h.revealed ? "Rivelato "+(h.revealed_at?fmtDate(h.revealed_at):"") : "Bozza · solo tu la vedi"}${h.audience.length ? " · per "+h.audience.map(id=>names[id]||"?").join(", ") : ""}</div>
         <h3><button type="button" className="linkish" onClick=${()=>onOpen(h)}>${h.title||"Senza titolo"}</button></h3>
         ${h.body && html`<p className="muted clamp">${h.body}</p>`}
+        ${M && !h.revealed && imp[String(h.id)] && html`<p className="muted" style=${{margin:"4px 0 0",fontSize:".8rem"}}>📂 ${imp[String(h.id)].session||"Importato"}${imp[String(h.id)].perChi ? html`<span> · Per chi: <b>${imp[String(h.id)].perChi}</b></span>` : ""}${imp[String(h.id)].rivela ? " · Rivela: "+imp[String(h.id)].rivela : ""}</p>`}
       </div>
       <${MarkBar} type="handout" id=${h.id} title=${h.title} noNote=${true}/>
       <${Annotations} type="handout" id=${h.id} title=${h.title}/>
@@ -5876,6 +5883,368 @@ function SheetsHub({chars, names, camp, adjustHp, onOpen, onMini, sessionOps, sp
   return split ? html`<div className="hub2"><div className="col">${left}</div><div className="col">${right}</div></div>` : html`${left}${right}`;
 }
 
+/* ---------- importazione dalla cartella della campagna (fase 24): parte senza interfaccia ---------- */
+const IMP_IMG = /\.(png|jpe?g|webp|gif)$/i, IMP_VTT = /\.(dd2vtt|uvtt|df2vtt)$/i;
+const impFold = s => String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[’`]/g,"'").toLowerCase().replace(/\s+/g," ").trim();
+const impSlug = s => impFold(s).replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+const impBase = f => String(f||"").split("/").pop().replace(/\.[^.]+$/,"");
+/* testo di una cella o di un file markdown → testo semplice per l'app */
+function impPlain(s){
+  return String(s||"").replace(/\r/g,"").replace(/<br\s*\/?>/gi,"\n").replace(/\\\|/g,"|")
+    .replace(/([.!?»”"])\s+\*\*([^*\n]{1,40}?[.:])\*\*\s/g,"$1\n\n$2 ").replace(/\*\*([^*\n]+?)\*\*/g,"$1").replace(/__([^_\n]+?)__/g,"$1")
+    .replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g,"$1$2").replace(/(^|[^_\w])_(?!\s)([^_\n]+?)_(?!\w)/g,"$1$2")
+    .replace(/`([^`\n]+)`/g,"$1").replace(/\[([^\]\n]+)\]\([^)\n]*\)/g,"$1").replace(/[ \t]+\n/g,"\n").trim();
+}
+/* un file .md accanto all'handout: il primo titolo "# …" diventa il titolo, il resto il testo */
+function impMdDoc(md){
+  let t = String(md||"").replace(/\r/g,""); t = t.replace(/^---\n[\s\S]*?\n---\n/, "");
+  let title = ""; const m = t.match(/^\s*#\s+(.+)\n?/); if (m){ title = impPlain(m[1]); t = t.slice(m.index + m[0].length); }
+  const body = impPlain(t.split("\n").map(l => l.replace(/^#{2,6}\s+(.*)$/, (x, h) => h.toUpperCase())).join("\n")).replace(/\n{3,}/g,"\n\n");
+  return {title, body};
+}
+/* tabelle markdown: righe che iniziano con "|" */
+function impCells(line){
+  const s = line.trim().replace(/^\|/,"").replace(/\|$/,""); const out = []; let cur = "";
+  for (let i = 0; i < s.length; i++){ if (s[i] === "\\" && s[i+1] === "|"){ cur += "\\|"; i++; continue; } if (s[i] === "|"){ out.push(cur.trim()); cur = ""; } else cur += s[i]; }
+  out.push(cur.trim()); return out;
+}
+function impTables(md){
+  const lines = String(md||"").replace(/\r/g,"").split("\n"); const tables = []; let i = 0;
+  while (i < lines.length){
+    if (/^\s*\|/.test(lines[i]) && i+1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i+1])){
+      const head = impCells(lines[i]).map(h => impFold(impPlain(h))); const rows = []; let j = i+2;
+      while (j < lines.length && /^\s*\|/.test(lines[j])){ rows.push(impCells(lines[j])); j++; }
+      tables.push({head, rows, start:i}); i = j; } else i++; }
+  return tables;
+}
+/* la sezione "## … Handout" dei materiali */
+function impSection(md, re){
+  const t = String(md||"").replace(/\r/g,""); const m = t.match(re); if (!m) return "";
+  const rest = t.slice(m.index + m[0].length); const end = rest.search(/^##\s/m);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+const impFilesIn = s => [...String(s||"").matchAll(/(?:^|[\s`(:,;"“«])((?:…|\.\.\.)?[^\s`"“”«»()|,;:]*?\.(?:png|jpe?g|webp|gif|dd2vtt|uvtt|df2vtt))(?=$|[\s`)"”»,;.|])/gi)].map(m=>m[1]);
+/* righe della tabella degli handout: {title, text, images, variants, perChi, rivela, discord} */
+function impHandoutRows(md){
+  const sec = impSection(md, /^##[^\n]*handout[^\n]*$/im); if (!sec) return [];
+  const tb = impTables(sec).find(t => t.head.some(h => h.startsWith("titolo"))); if (!tb) return [];
+  const col = (...names) => tb.head.findIndex(h => names.some(n => h.startsWith(n)));
+  const cT = col("titolo"), cX = col("testo"), cI = col("immagine"), cP = col("per chi","destinatar"), cR = col("rivela","quando"), cD = col("discord");
+  return tb.rows.map(r => { const img = cI >= 0 ? (r[cI]||"") : "";
+    return {title: impPlain(r[cT]||"").slice(0,120), text: impPlain(cX >= 0 ? r[cX] : ""), imageCell: impPlain(img), images: impFilesIn(img),
+      variants: /una delle|una per|versioni/i.test(img), perChi: impPlain(cP >= 0 ? r[cP] : ""), rivela: impPlain(cR >= 0 ? r[cR] : ""), discord: cD >= 0 ? /^s[iì]/i.test(impPlain(r[cD])) : false}; })
+    .filter(r => r.title);
+}
+/* un nome abbreviato ("…-deserto.jpg") si completa con i file veri della cartella */
+function impResolveImage(name, files, first){
+  const n = impFold(String(name).replace(/^(…|\.\.\.)/, ""));
+  const exact = files.find(f => impFold(f) === n); if (exact) return exact;
+  if (/^(…|\.\.\.)/.test(name)){ const pre = first ? impFold(impBase(first)).split("-").slice(0, 2).join("-") : "";
+    const c = files.filter(f => impFold(f).endsWith(n) && (!pre || impFold(f).startsWith(pre))); if (c.length === 1) return c[0]; }
+  return null;
+}
+/* nomi delle mappe dai materiali: {nome file in minuscolo → nome della mappa} */
+function impMapNames(md){
+  const t = String(md||"").replace(/\r/g,""); const out = {}; const named = [];
+  const nameIn = p => { const m = p.match(/nome\s+\*\*([^*\n]+)\*\*/i) || p.match(/\+\s*Mappa[”"]?\s*(?:→|->)\s*\*\*([^*\n]+)\*\*/i) || p.match(/sulla mappa\s+[“"«]([^”"»\n]+)[”"»]/i);
+    return m ? impPlain(m[1]).replace(/[.,;:]+$/,"").trim() : ""; };
+  for (const p of t.split(/\n\s*\n/)){ const nm = nameIn(p); if (!nm) continue; named.push(nm);
+    for (const f of impFilesIn(p)){ const k = f.toLowerCase(); if (!/-master\./i.test(k) && !/^versione-master/i.test(k) && !out[k]) out[k] = nm; } }
+  for (const tb of impTables(t)){ const cF = tb.head.findIndex(h => h === "file"), cM = tb.head.findIndex(h => h.startsWith("mappa"));
+    if (cF < 0 || cM < 0) continue;
+    for (const r of tb.rows) for (const f of impFilesIn(r[cF])){ const k = f.toLowerCase(); if (!out[k]) out[k] = impPlain(r[cM]); } }
+  return {byFile: out, named};
+}
+/* "isola-panoramica-giocatori" → "isola"; "mappa-superficie-giocatori" → "superficie" */
+const impMapStem = f => impBase(f).toLowerCase().replace(/^versione-master-/,"").replace(/-(giocatori|master|player|players)$/,"").replace(/-panoramica$/,"").replace(/^mappa-/,"");
+const impNice = s => { const t = String(s||"").replace(/(\d)-(?=\d)/g,"$1\u2013").replace(/-/g," ").replace(/\u2013/g,"-").replace(/\b([ld]) (?=[aeiouh])/gi, "$1'").replace(/\s+/g," ").trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
+function impMapName(file, names){
+  const k = String(file).split("/").pop().toLowerCase();
+  if (names.byFile[k]) return {name: names.byFile[k], sure: true, how: "file"};
+  const sl = impBase(k);
+  const hit = names.named.find(n => impSlug(n) === sl || impSlug(n) === impMapStem(k) || impSlug(n).replace(/^(il|lo|la|l|i|gli|le)-/,"") === impMapStem(k));
+  if (hit) return {name: hit, sure: true, how: "slug"};
+  return {name: impNice(IMP_VTT.test(k) ? sl : impMapStem(k)), sure: false};
+}
+/* destinatari: "Tutti" → tutto il gruppo; altrimenti i giocatori il cui nome (o quello del personaggio) compare nel testo */
+function impAudience(text, players){
+  const f = impFold(String(text||"").replace(/[-_]/g," "));
+  if (!f || /^tutt[ie]\b/.test(f)) return {ids: [], sure: !!f};
+  const ids = players.filter(p => [p.name, p.char, String(p.char||"").split(/\s+/)[0]].filter(x => x && impFold(x).length >= 4).some(x => f.includes(impFold(x)))).map(p => p.id);
+  return {ids: [...new Set(ids)], sure: ids.length > 0};
+}
+function impHash(s){ let h = 2166136261; const t = String(s); for (let i = 0; i < t.length; i++){ h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); }
+
+/* piano dell'importazione di una sessione.
+   files: [{rel:"Mappe/x.dd2vtt", size, mtime}] (percorsi relativi alla cartella della sessione)
+   md: testo di materiali-app-sessione-N.md (o "")
+   ctx: {session:"Sessione 2", planes:[[k,nome]], records:{key:rec}, handouts:[...], archive:[...], players:[{id,name,char}], mdFor:{"Handout/x.md": testo}} */
+function impPlan(files, md, ctx){
+  const S = ctx.session, items = [];
+  const rec = k => ctx.records[k]; const sig = f => f ? f.size+":"+Math.round(f.mtime||0) : "";
+  const planeByName = n => (ctx.planes.find(([k, nm]) => impFold(nm) === impFold(n)) || [])[0] || null;
+  const planeAlive = k => ctx.planes.some(p => p[0] === k);
+  const inDir = (d) => files.filter(f => impFold(f.rel.split("/")[0]) === d && f.rel.split("/").length === 2);
+  const mapsF = inDir("mappe"), hoF = inDir("handout"), otherF = inDir("altre immagini");
+  const names = impMapNames(md);
+  const st = (r, alive, s) => !r || !alive ? null : (r.sig === s ? "uguale" : "modificato");
+  /* mappe da battaglia */
+  for (const f of mapsF.filter(f => IMP_VTT.test(f.rel))){
+    const key = `${S}/mappe/${impBase(f.rel).toLowerCase()}`, r = rec(key), s = sig(f), nm = impMapName(f.rel, names);
+    let status = st(r, r && planeAlive(r.target), s), plane = r && planeAlive(r.target) ? r.target : null;
+    if (!status){ plane = planeByName(nm.name); status = plane ? "esiste" : "nuovo"; }
+    items.push({id:key, key, kind:"battaglia", file:f, name:nm.name, sure:nm.sure, how:nm.how, plane, status, sig:s,
+      on: status === "nuovo" ? nm.sure : status === "modificato"}); }
+  /* immagini delle mappe: versione per i giocatori (Mappe + Cronache) e versione del master */
+  const imgs = mapsF.filter(f => IMP_IMG.test(f.rel));
+  const isMasterImg = f => /-master\.[^.]+$/i.test(f.rel) || /^versione-master-/i.test(impBase(f.rel));
+  for (const f of imgs.filter(f => !isMasterImg(f))){
+    const key = `${S}/mappe/${impBase(f.rel).toLowerCase()}`, r = rec(key), s = sig(f), nm = impMapName(f.rel, names);
+    const archAlive = r && r.info?.archive && ctx.archive.some(a => String(a.id) === String(r.info.archive));
+    let status = st(r, r && (planeAlive(r.target) || archAlive), s), plane = r && planeAlive(r.target) ? r.target : null;
+    if (!status){ plane = planeByName(nm.name); status = plane ? "esiste" : "nuovo"; }
+    items.push({id:key, key, kind:"mappa", file:f, name:nm.name, sure:nm.sure, how:nm.how, plane, status, sig:s, toMaps:true, toArchive:true, oldArchive: archAlive ? r.info.archive : null,
+      on: status === "nuovo" || status === "modificato"}); }
+  /* due file con lo stesso nome di mappa: vince quello citato esplicitamente nei materiali */
+  for (const it of items) if (it.sure && it.how === "slug" && items.some(o => o !== it && impFold(o.name) === impFold(it.name) && o.how === "file")){
+    it.name = impNice(it.kind === "battaglia" ? impBase(it.file.rel).toLowerCase() : impMapStem(it.file.rel)); it.sure = false; it.how = "";
+    if (!(rec(it.key))){ it.plane = planeByName(it.name); it.status = it.plane ? "esiste" : "nuovo"; it.on = false; } }
+  /* versioni del master: "x-master.png" accanto a "x-giocatori.png", "versione-master-<mappa>.jpg" (anche in Altre immagini) */
+  const masterF = [...imgs.filter(isMasterImg), ...otherF.filter(f => IMP_IMG.test(f.rel) && /^versione-master-/i.test(impBase(f.rel)))];
+  for (const f of masterF){
+    const key = `${S}/master/${impBase(f.rel).toLowerCase()}`, r = rec(key), s = sig(f);
+    const stem = impMapStem(f.rel);
+    const partner = items.find(it => (it.kind === "battaglia" || it.kind === "mappa") && (impMapStem(it.file.rel) === stem || impBase(it.file.rel).toLowerCase() === stem));
+    let status = st(r, r && planeAlive(r.target), s), plane = r && planeAlive(r.target) ? r.target : null;
+    if (!status){ plane = partner ? partner.plane : null; status = partner || plane ? (partner && partner.status === "esiste" ? "esiste" : "nuovo") : "senza mappa"; }
+    items.push({id:key, key, kind:"master", file:f, name: partner ? partner.name : impNice(stem), partner: partner ? partner.id : null, plane, status, sig:s,
+      on: status === "modificato" || (status === "nuovo" && !!partner && partner.on)}); }
+  /* handout dalla tabella dei materiali */
+  const allImg = [...hoF, ...mapsF, ...otherF].filter(f => IMP_IMG.test(f.rel));
+  const hoNames = allImg.map(f => f.rel.split("/")[1]); const used = new Set();
+  const fileOf = n => allImg.find(f => f.rel.split("/")[1] === n);
+  const findHo = (title) => ctx.handouts.find(h => impFold(h.title) === impFold(title));
+  const hoItem = (base) => { const key = base.key, r = rec(key); const alive = r && ctx.handouts.find(h => String(h.id) === String(r.target));
+    const s = impHash([base.title, base.text, base.file ? sig(base.file) : ""].join("|"));
+    let status = st(r, alive, s), target = alive ? alive.id : null, revealed = !!(alive && alive.revealed);
+    if (!status){ const ex = findHo(base.title); if (ex){ status = "esiste"; target = ex.id; revealed = !!ex.revealed; } else status = "nuovo"; }
+    const aud = impAudience(base.perChi || base.fromName || "", ctx.players);
+    return {...base, kind:"handout", status, target, revealed, sig:s, audience: aud.ids, audSure: aud.sure || /^tutt/i.test(impFold(base.perChi||"")),
+      on: base.on !== false && (status === "nuovo" || (status === "modificato" && !revealed))}; };
+  for (const row of impHandoutRows(md)){
+    const resolved = []; let missing = [];
+    row.images.forEach((n, i) => { const f = impResolveImage(n, hoNames, row.images[0]); if (f){ resolved.push(f); used.add(f); } else missing.push(n); });
+    const list = row.variants && resolved.length > 1 ? resolved : resolved.slice(0, 1);
+    if (!row.variants && row.images.length > 1) missing = [];   // es. "carta.png (vuota: altra.png)": conta solo la prima
+    list.forEach(n => used.add(n));
+    if (list.length > 1){
+      const pre = impBase(list[0]).split("-"); let c = 0; while (list.every(n => impBase(n).split("-")[c] === pre[c])) c++;
+      for (const n of list){ const v = impNice(impBase(n).split("-").slice(c).join("-")) || impBase(n);
+        items.push(hoItem({id:`${S}/handout/${impSlug(row.title)}#${impSlug(impBase(n))}`, key:`${S}/handout/${impSlug(row.title)}#${impSlug(impBase(n))}`, title: `${row.title} — ${v}`.slice(0,120), text: row.text, file: fileOf(n),
+          perChi: row.perChi, rivela: row.rivela, discord: row.discord, variant: v})); } }
+    else items.push(hoItem({id:`${S}/handout/${impSlug(row.title)}`, key:`${S}/handout/${impSlug(row.title)}`, title: row.title, text: row.text, file: list[0] ? fileOf(list[0]) : null,
+      perChi: row.perChi, rivela: row.rivela, discord: row.discord, missing: missing.length ? missing : null}));
+  }
+  /* immagini nella cartella Handout che i materiali non citano: un .md con lo stesso nome dà titolo e testo */
+  for (const f of hoF.filter(f => IMP_IMG.test(f.rel) && !used.has(f.rel.split("/")[1]))){
+    const b = impBase(f.rel), b2 = b.replace(/^handout-/i, "");
+    const mdKey = Object.keys(ctx.mdFor||{}).find(k => [b, b2].some(x => impFold(impBase(k)) === impFold(x)));
+    const doc = mdKey ? impMdDoc(ctx.mdFor[mdKey]) : null;
+    const title = (doc && doc.title) || impNice(b2);
+    items.push(hoItem({id:`${S}/handout/file:${impSlug(b)}`, key:`${S}/handout/file:${impSlug(b)}`, title, text: doc ? doc.body : "", file: f, extra: true, fromName: b2,
+      perChi: "", rivela: "", on: !!doc}));
+  }
+  return items;
+}
+
+/* cartella scelta: il riferimento resta nel browser (IndexedDB), separato per progetto Supabase */
+const IMP_DB_KEY = "importDir:" + SUPABASE_URL;
+function impIdb(mode, val){ return new Promise((res, rej)=>{ let r; try { r = indexedDB.open("taccuino-import", 1); } catch(e){ rej(e); return; }
+  r.onupgradeneeded = ()=>r.result.createObjectStore("kv"); r.onerror = ()=>rej(r.error);
+  r.onsuccess = ()=>{ try { const tx = r.result.transaction("kv", mode === "get" ? "readonly" : "readwrite"); const st = tx.objectStore("kv");
+    const q = mode === "get" ? st.get(IMP_DB_KEY) : mode === "del" ? st.delete(IMP_DB_KEY) : st.put(val, IMP_DB_KEY);
+    q.onsuccess = ()=>res(q.result); q.onerror = ()=>rej(q.error); } catch(e){ rej(e); } }; }); }
+async function impWalk(dh, prefix, depth, out){
+  if (depth > 5 || out.length > 6000) return out;
+  for await (const [name, h] of dh.entries()){ if (name.startsWith(".") || name === "node_modules") continue;
+    const p = prefix ? prefix + "/" + name : name;
+    if (h.kind === "directory") await impWalk(h, p, depth+1, out); else out.push({path:p, get: ()=>h.getFile()}); }
+  return out; }
+/* raggruppa i file per "Sessione N" (si può scegliere MIO, Storia o direttamente una cartella di sessione) */
+function impSessions(rootName, entries){
+  const isS = s => /^sessione\s*\d+$/i.test(String(s).trim()); const map = {};
+  for (const e of entries){ const seg = e.path.split("/"); const i = seg.findIndex(isS); let label, rel;
+    if (i >= 0 && i < seg.length-1){ label = seg[i]; rel = seg.slice(i+1).join("/"); }
+    else if (i < 0 && isS(rootName)){ label = rootName; rel = e.path; } else continue;
+    label = "Sessione " + String(label).match(/\d+/)[0]; (map[label] ||= []).push({...e, rel}); }
+  return Object.entries(map).map(([label, files]) => ({label, n: Number(label.match(/\d+/)[0]), files})).sort((a,b)=>b.n-a.n); }
+
+const IMP_KIND = {battaglia:"Mappe da battaglia (Dungeondraft)", mappa:"Mappe e panoramiche: sezione Mappe + Cronache", master:"Versioni del master", handout:"Handout (bozze)"};
+const IMP_ST = {nuovo:["nuovo","var(--accent)"], modificato:["modificato","#c08a2a"], uguale:["già caricato","var(--muted)"], esiste:["già nell’app","var(--muted)"], "senza mappa":["manca la mappa","var(--heart)"]};
+
+function ImportPanel({sb, me, camp, chars, ops}){
+  const [dir, setDir] = useState(null); const [busy, setBusy] = useState(false); const [err, setErr] = useState(""); const [open, setOpen] = useState(null);
+  const canPick = typeof window.showDirectoryPicker === "function"; const inRef = useRef(null);
+  useEffect(()=>{ if (canPick) impIdb("get").then(h=>{ if (h) setDir(h); }).catch(()=>{}); },[]);
+  const scan = async (h) => { setBusy(true); setErr("");
+    try { if (h.queryPermission && await h.queryPermission({mode:"read"}) !== "granted" && await h.requestPermission({mode:"read"}) !== "granted") throw new Error("il browser non ha dato il permesso di leggere la cartella");
+      const entries = await impWalk(h, "", 0, []); const ss = impSessions(h.name, entries);
+      if (!ss.length) throw new Error(`in “${h.name}” non trovo cartelle “Sessione N”. Scegli MIO, Storia o la cartella di una sessione.`);
+      setOpen({root:h.name, sessions:ss}); } catch(e){ setErr("Cartella non letta: "+e.message); }
+    setBusy(false); };
+  const pick = async () => { setErr("");
+    if (!canPick){ inRef.current?.click(); return; }
+    try { const h = await window.showDirectoryPicker({id:"taccuino-import", mode:"read"}); setDir(h); impIdb("put", h).catch(()=>{}); await scan(h); }
+    catch(e){ if (e.name !== "AbortError") setErr("Cartella non scelta: "+e.message); } };
+  const fromInput = (fl) => { const files = [...(fl||[])]; if (!files.length) return;
+    const root = files[0].webkitRelativePath.split("/")[0];
+    const entries = files.map(f => ({path: f.webkitRelativePath.split("/").slice(1).join("/"), get: async()=>f})).filter(e => !e.path.split("/").some(s=>s.startsWith(".")));
+    const ss = impSessions(root, entries); if (inRef.current) inRef.current.value = "";
+    if (!ss.length){ setErr(`In “${root}” non trovo cartelle “Sessione N”.`); return; } setOpen({root, sessions:ss}); };
+  return html`<section className="panel">
+    <div className="panel-h"><h3>Importa dalla cartella</h3></div>
+    <p className="muted" style=${{margin:0,fontSize:".85rem"}}>Carica mappe, versioni del master e handout di una sessione dalla cartella della campagna sul PC (MIO → Storia → Sessione N), con i testi presi da <span className="mono">materiali-app-sessione-N.md</span>. Prima vedi l’elenco e scegli cosa caricare; gli handout arrivano come bozze.</p>
+    <div className="row" style=${{gap:8}}>
+      ${dir && canPick && html`<button type="button" className="btn primary small" disabled=${busy} onClick=${()=>scan(dir)}>${busy ? "Leggo…" : "Sincronizza “"+dir.name+"”"}</button>`}
+      <button type="button" className=${"btn small"+(dir && canPick ? "" : " primary")} disabled=${busy} onClick=${pick}>${dir && canPick ? "Cambia cartella" : "Scegli la cartella"}</button>
+      <input ref=${inRef} type="file" hidden webkitdirectory="" directory="" multiple onChange=${e=>fromInput(e.target.files)}/>
+    </div>
+    ${!canPick && html`<p className="muted" style=${{margin:0,fontSize:".8rem"}}>Con questo browser la cartella va scelta ogni volta (con Chrome o Edge sul PC resta memorizzata).</p>`}
+    ${err && html`<p className="err" role="alert" style=${{margin:0}}>${err}</p>`}
+    ${open && html`<${ImportModal} sb=${sb} me=${me} camp=${camp} chars=${chars} ops=${ops} root=${open.root} sessions=${open.sessions} onClose=${()=>setOpen(null)}/>`}
+  </section>`;
+}
+
+function ImportModal({sb, me, camp, chars, ops, root, sessions, onClose}){
+  const [sel, setSel] = useState(sessions[0].label); const S = sessions.find(s=>s.label===sel) || sessions[0];
+  const [items, setItems] = useState(null); const [err, setErr] = useState(""); const [info, setInfo] = useState(null);
+  const [records, setRecords] = useState(null); const [showSame, setShowSame] = useState(false);
+  const [run, setRun] = useState(null);   // {done:{id:"ok"|messaggio}, active}
+  const players = useMemo(()=> camp.members.filter(m=>m.user_id && m.user_id!==me.id).map(m=>({id:m.user_id, name:m.name||"", char:(chars.find(c=>c.owner===m.user_id && !c.hidden)||{}).name||""})), [camp.members, chars]);
+  const pname = Object.fromEntries(players.map(p=>[p.id, p.char || p.name || "Giocatore"]));
+  const loadRecords = async () => { const {data, error} = await sb.from("imported_files").select("*");
+    if (error){ setErr("Registro delle importazioni non leggibile: "+error.message+(/imported_files|schema cache|relation/i.test(error.message) ? " (esegui fase24.sql)" : "")); return null; }
+    const r = Object.fromEntries((data||[]).map(x=>[x.key, x])); setRecords(r); return r; };
+  const plan = async (recs) => { setErr(""); setItems(null); setRun(null);
+    try { const files = []; for (const e of S.files){ const f = await e.get(); files.push({rel:e.rel, size:f.size, mtime:f.lastModified, get:e.get}); }
+      const mdE = files.filter(f => f.rel.split("/").length === 1 && /^materiali.*\.md$/i.test(f.rel)).sort((a,b)=>b.mtime-a.mtime)[0];
+      const md = mdE ? await (await mdE.get()).text() : "";
+      const mdFor = {}; for (const f of files.filter(f => /^handout\/[^/]+\.md$/i.test(f.rel))) mdFor[f.rel] = await (await f.get()).text();
+      const it = impPlan(files, md, {session:S.label, planes:PLANES, records:recs||{}, handouts:camp.handouts||[], archive:camp.archive||[], players, mdFor});
+      setInfo({md: mdE ? mdE.rel : null, n: files.length}); setItems(it); }
+    catch(e){ setErr("Non riesco a leggere la sessione: "+e.message); } };
+  useEffect(()=>{ (async()=>{ const r = records || await loadRecords(); if (r) plan(r); })(); },[sel]);
+  const upd = (id, patch) => setItems(xs => xs.map(x => x.id===id ? {...x, ...patch} : x));
+  const saveRec = (it, target, extra={}) => sb.from("imported_files").upsert({key:it.key, kind:it.kind, target: target==null ? null : String(target), sig:it.sig,
+    info:{session:S.label, file:it.file?.rel || null, name:it.name || it.title || "", perChi:it.perChi || "", rivela:it.rivela || "", ...extra}, updated_at:new Date().toISOString()});
+
+  const go = async () => { const todo = items.filter(x=>x.on); if (!todo.length) return;
+    const done = {}; const planeOf = {}; const made = {}; setRun({done:{}, active:true, total:todo.length});
+    const mark = (id, v) => { done[id] = v; setRun({done:{...done}, active:true, total:todo.length}); };
+    const newPlane = async (name) => { const k = impFold(name); if (made[k]) return made[k];
+      const r = await ops.cfgOps.addPlane(String(name).trim().slice(0,40) || "Mappa", false); if (r.error) throw new Error(r.error); made[k] = r.key; return r.key; };
+    const order = ["battaglia","mappa","master","handout"];
+    for (const it of [...todo].sort((a,b)=>order.indexOf(a.kind)-order.indexOf(b.kind))){
+      mark(it.id, "…");
+      try {
+        if (it.kind === "battaglia"){
+          const plane = it.plane || await newPlane(it.name);
+          const u = parseUvtt(JSON.parse(await (await it.file.get()).text()));
+          const m = await ops.onUpload(plane, new File([u.blob], `dd-${plane}.${u.ext}`, {type:u.blob.type})); if (m) throw new Error(m);
+          const m1 = await ops.sceneOps.setScene(plane, {battle:true, grid:u.grid, walls:u.walls, lights:u.lights}); if (m1) throw new Error(m1);
+          const m2 = await ops.sceneOps.setState(plane, {doors:u.doors, fog_mode: u.walls.length ? "walls" : "manual", dark: !!u.dark, explored:[], fog:[]}); if (m2) throw new Error(m2);
+          if (it.status !== "nuovo") await ops.sceneOps.setState(plane, {locks:{}});
+          planeOf[it.id] = plane; const {error} = await saveRec(it, plane); if (error) throw new Error("caricata, ma non registrata: "+error.message);
+        } else if (it.kind === "mappa"){
+          const file = await it.file.get(); let plane = it.plane || null, archive = null;
+          if (it.toMaps){ plane = plane || await newPlane(it.name); const m = await ops.onUpload(plane, file); if (m) throw new Error(m); planeOf[it.id] = plane; }
+          if (it.toArchive){ const out = {}; const m = await ops.archiveOps.addFile(file, {folder:S.label, title:it.name, plane, visible:false, out}); if (m) throw new Error(m); archive = out.id || null;
+            if (it.oldArchive){ const old = (camp.archive||[]).find(a => String(a.id) === String(it.oldArchive)); if (old) await ops.archiveOps.remove(old); } }
+          const {error} = await saveRec(it, plane, {archive}); if (error) throw new Error("caricata, ma non registrata: "+error.message);
+        } else if (it.kind === "master"){
+          const plane = it.plane || (it.partner && planeOf[it.partner]); if (!plane) throw new Error("prima va caricata la mappa “"+it.name+"”");
+          const m = await ops.onUploadMaster(plane, await it.file.get()); if (m) throw new Error(m);
+          const {error} = await saveRec(it, plane); if (error) throw new Error("caricata, ma non registrata: "+error.message);
+        } else if (it.kind === "handout"){
+          let image_path; const old = it.target ? (camp.handouts||[]).find(h => String(h.id) === String(it.target)) : null;
+          if (it.file){ const f = await compressImage(await it.file.get()); const ext = (f.name.split(".").pop()||"jpg").toLowerCase().replace(/[^a-z0-9]/g,"");
+            const path = `h-${Date.now()}-${uid()}.${ext}`; const up = await sb.storage.from("handouts").upload(path, f, {contentType:f.type||"image/jpeg", cacheControl:LONG_CACHE});
+            if (up.error) throw new Error("immagine: "+up.error.message); image_path = path; }
+          const row = {title:it.title.trim().slice(0,120) || "Senza titolo", body:it.text || "", ...(image_path ? {image_path} : {})};
+          let id;
+          if (old){ const r = await sb.from("handouts").update(row).eq("id", old.id); if (r.error) throw new Error(r.error.message); id = old.id;
+            if (image_path && old.image_path) sb.storage.from("handouts").remove([old.image_path]); }
+          else { const r = await sb.from("handouts").insert({...row, audience:it.audience||[]}).select("id").single(); if (r.error){ if (image_path) sb.storage.from("handouts").remove([image_path]); throw new Error(r.error.message); } id = r.data.id; }
+          const {error} = await saveRec(it, id); if (error) throw new Error("salvato, ma non registrato: "+error.message);
+        }
+        mark(it.id, "ok");
+      } catch(e){ mark(it.id, e.message || String(e)); }
+    }
+    await Promise.all([camp.loadChron(), camp.loadArchive(), camp.loadMmaps()]); camp.reload();
+    setRun({done:{...done}, active:false, total:todo.length}); };
+  const link = async () => { const ex = items.filter(x=>x.status==="esiste" && !x.on && (x.plane || x.target)); setErr("");
+    for (const it of ex){ const {error} = await saveRec(it, it.kind === "handout" ? it.target : it.plane); if (error){ setErr("Non collegato: "+error.message); break; } }
+    const r = await loadRecords(); if (r) plan(r); };
+
+  const shown = (items||[]).filter(x => showSame || x.status !== "uguale" || run?.done[x.id]);
+  const nOn = (items||[]).filter(x=>x.on).length; const nSame = (items||[]).filter(x=>x.status==="uguale").length;
+  const nLink = (items||[]).filter(x=>x.status==="esiste" && !x.on && (x.plane || x.target)).length;
+  const okN = run ? Object.values(run.done).filter(v=>v==="ok").length : 0, koN = run ? Object.values(run.done).filter(v=>v!=="ok" && v!=="…").length : 0;
+  const locked = !!run?.active;
+  const row = (it) => { const [stTxt, stCol] = IMP_ST[it.status] || [it.status, "var(--muted)"]; const res = run?.done[it.id];
+    return html`<div key=${it.id} className="imp-row">
+      <input type="checkbox" aria-label="Carica" checked=${!!it.on} disabled=${locked || it.status==="senza mappa"} onChange=${e=>upd(it.id, {on:e.target.checked})}/>
+      <div className="imp-main">
+        <div className="row" style=${{gap:6,flexWrap:"wrap"}}>
+          ${it.kind === "handout" ? html`<input className="field imp-name" value=${it.title} disabled=${locked} onChange=${e=>upd(it.id, {title:e.target.value})}/>`
+            : it.kind === "master" ? html`<b>${it.name}</b>`
+            : html`<input className="field imp-name" value=${it.name} disabled=${locked || !!it.plane} title=${it.plane ? "Va sulla mappa esistente con questo nome" : "Nome della nuova mappa"} onChange=${e=>upd(it.id, {name:e.target.value})}/>`}
+          <span className="chip" style=${{borderColor:stCol, color:stCol}}>${stTxt}</span>
+          ${!it.sure && (it.kind === "battaglia" || it.kind === "mappa") && it.status === "nuovo" && html`<span className="chip" title="Il nome viene dal file: nei materiali non l’ho trovato">non nei materiali</span>`}
+          ${res === "ok" ? html`<span className="chip" style=${{borderColor:"var(--accent)",color:"var(--accent)"}}>✓ fatto</span>` : res === "…" ? html`<span className="chip">in corso…</span>` : res ? html`<span className="err" style=${{fontSize:".8rem"}}>✗ ${res}</span>` : null}
+        </div>
+        <div className="muted imp-sub">${it.file ? html`<span className="mono">${it.file.rel}</span>` : "solo testo"}
+          ${it.kind === "battaglia" && it.status !== "nuovo" && " · reimportando si azzerano nebbia esplorata e serrature"}
+          ${it.kind === "master" && " · versione del master di “"+it.name+"”"}
+          ${it.missing && html`<span> · <span className="err">immagine non trovata: ${it.missing.join(", ")}</span></span>`}
+          ${it.kind === "handout" && it.status !== "nuovo" && it.revealed && html`<span> · <b>già rivelato</b>: aggiornandolo cambia anche per i giocatori</span>`}
+          ${it.kind === "handout" && it.status !== "nuovo" && " · aggiorna titolo, testo e immagine; i destinatari restano quelli di adesso"}</div>
+        ${it.kind === "mappa" && html`<div className="row" style=${{gap:12,fontSize:".85rem"}}>
+          <label className="row" style=${{gap:5}}><input type="checkbox" checked=${it.toMaps} disabled=${locked} onChange=${e=>upd(it.id, {toMaps:e.target.checked})}/>sezione Mappe ${it.plane ? "(sostituisce l’immagine)" : "(nuova mappa, la vedono subito tutti)"}</label>
+          <label className="row" style=${{gap:5}}><input type="checkbox" checked=${it.toArchive} disabled=${locked} onChange=${e=>upd(it.id, {toArchive:e.target.checked})}/>Cronache → Mappe, cartella ${S.label} (nascosta)</label></div>`}
+        ${it.kind === "handout" && html`<div className="imp-sub">
+          ${it.text ? html`<p className="muted clamp" style=${{margin:"2px 0"}}>${it.text}</p>` : null}
+          ${(it.perChi || it.rivela) && html`<div className="muted">${it.perChi && html`<span>Per chi: <b>${it.perChi}</b></span>`}${it.perChi && it.rivela && " · "}${it.rivela && html`<span>Rivela: ${it.rivela}</span>`}</div>`}
+          ${it.status === "nuovo" && html`<div><div className="planes" role="group" aria-label="Destinatari" style=${{marginTop:4}}>
+            <button type="button" disabled=${locked} aria-pressed=${!it.audience.length} onClick=${()=>upd(it.id, {audience:[], audSure:true})}>Tutto il gruppo</button>
+            ${players.map(p=>html`<button type="button" key=${p.id} disabled=${locked} aria-pressed=${it.audience.includes(p.id)} onClick=${()=>upd(it.id, {audSure:true, audience: it.audience.includes(p.id) ? it.audience.filter(x=>x!==p.id) : [...it.audience, p.id]})}>${pname[p.id]}</button>`)}</div>
+            ${!it.audSure && html`<div className="err" style=${{fontSize:".8rem"}}>⚠ Destinatari da scegliere${it.perChi ? " (“"+it.perChi+"”)" : ""}: se non tocchi niente va a tutto il gruppo quando lo riveli.</div>`}</div>`}
+        </div>`}
+      </div></div>`; };
+  return ReactDOM.createPortal(html`<div className="modal-back" role="dialog" aria-modal="true" aria-label="Importa dalla cartella" onClick=${e=>{ if (e.target===e.currentTarget && !locked) onClose(); }}>
+    <div className="modal imp-modal">
+      <div className="row" style=${{gap:8}}><div><div className="eyebrow">Importa da “${root}”</div><h2 style=${{margin:0}}>${S.label}</h2></div><span className="spacer"></span>
+        ${sessions.length > 1 && html`<select className="field" style=${{width:"auto"}} value=${sel} disabled=${locked} onChange=${e=>setSel(e.target.value)} aria-label="Sessione">${sessions.map(s=>html`<option key=${s.label} value=${s.label}>${s.label}</option>`)}</select>`}</div>
+      ${info && html`<p className="muted" style=${{margin:0,fontSize:".85rem"}}>${info.md ? html`<span>Testi e nomi da <span className="mono">${info.md}</span>.</span>` : html`<span className="err">Nella cartella non c’è materiali-app-sessione-N.md: nomi dai file, handout senza testo.</span>`} Le bozze degli handout restano nascoste finché non premi “Rivela”; le copie in Cronache sono nascoste ai giocatori. Le mappe nuove nella sezione Mappe invece le vedono tutti.</p>`}
+      ${err && html`<p className="err" role="alert" style=${{margin:0}}>${err}</p>`}
+      ${!items && !err && html`<p className="muted">Leggo la cartella…</p>`}
+      ${items && items.length === 0 && html`<p className="muted">In questa sessione non ci sono mappe né handout da caricare.</p>`}
+      ${items && ["battaglia","mappa","master","handout"].map(k=>{ const g = shown.filter(x=>x.kind===k); return g.length ? html`<div key=${k} className="imp-group">
+        <div className="row" style=${{gap:8}}><h3 style=${{margin:0,fontSize:"1rem"}}>${IMP_KIND[k]}</h3><span className="spacer"></span>
+          <button type="button" className="linkish" disabled=${locked} onClick=${()=>setItems(xs=>xs.map(x=>x.kind===k && g.includes(x) && x.status!=="senza mappa" ? {...x, on:!g.every(y=>y.on || y.status==="senza mappa")} : x))}>${g.every(y=>y.on || y.status==="senza mappa") ? "Nessuno" : "Tutti"}</button></div>
+        ${g.map(row)}</div>` : null; })}
+      ${nSame > 0 && html`<label className="row" style=${{gap:6,fontSize:".85rem"}}><input type="checkbox" checked=${showSame} onChange=${e=>setShowSame(e.target.checked)}/>Mostra anche quelli già caricati e non cambiati (${nSame})</label>`}
+      ${run && !run.active && html`<p style=${{margin:0}}><b>${okN} caricati</b>${koN ? html`<span>, <span className="err">${koN} con errori</span></span>` : ""}.</p>`}
+      <div className="row" style=${{gap:8}}>
+        ${nLink > 0 && !locked && html`<button type="button" className="btn small" title="Registra come già importati gli elementi che sono già nell’app (stesso nome), senza caricarli di nuovo: le prossime volte vedrai solo le novità e i file cambiati" onClick=${link}>Collega i già presenti (${nLink})</button>`}
+        <span className="spacer"></span>
+        ${run && !run.active && html`<button type="button" className="btn" onClick=${async()=>{ const r = await loadRecords(); if (r) plan(r); }}>Ricontrolla</button>`}
+        <button type="button" className="btn" disabled=${locked} onClick=${onClose}>Chiudi</button>
+        <button type="button" className="btn primary" disabled=${locked || !nOn} onClick=${go}>${locked ? "Carico… "+Object.values(run.done).filter(v=>v!=="…").length+"/"+run.total : "Carica ("+nOn+")"}</button>
+      </div>
+    </div></div>`, document.body);
+}
+
 /* spazio occupato nei contenitori di file + interruttore della compressione */
 function StoragePanel({sb}){
   const [res, setRes] = useState(null); const [busy, setBusy] = useState(false); const [err, setErr] = useState(""); const [comp, setComp] = useState(imgCompressOn());
@@ -5908,7 +6277,7 @@ function StoragePanel({sb}){
   </section>`;
 }
 
-function TableView({sb, me, chars, names, camp, onFree, act, adjustHp, clockOps, foeUrls={}, onMini, onOpen, sessionOps}){
+function TableView({sb, me, chars, names, camp, onFree, act, adjustHp, clockOps, foeUrls={}, onMini, onOpen, sessionOps, importOps}){
   const {combat, fighters, secrets, rolls} = camp;
   const session = me.isMaster ? (CFG.session || []) : [];
   const groups = useMemo(()=> me.isMaster ? sheetGroups(chars, camp.foes, camp.npcs, session) : null, [me.isMaster, chars, camp.foes, camp.npcs, session.join()]);
@@ -5918,7 +6287,7 @@ function TableView({sb, me, chars, names, camp, onFree, act, adjustHp, clockOps,
       <div className="col"><${Initiative} combat=${combat} fighters=${fighters} secrets=${secrets} chars=${chars} me=${me} act=${act} groups=${groups} names=${names} foes=${camp.foes}/><${ClocksPanel} clocks=${camp.clocks} ops=${clockOps} err=${camp.clocksErr}/></div>
       <div className="col"><${SheetsHub} chars=${chars} names=${names} camp=${camp} adjustHp=${adjustHp} onOpen=${onOpen} onMini=${onMini} sessionOps=${sessionOps}/>
         <${WorldPanel} sb=${sb} world=${camp.world} setWorld=${camp.setWorld} chars=${chars}/><${DiceTray} onFree=${onFree} master=${true}/></div>
-      <div className="col"><${Feed} rolls=${rolls}/><${SoundsPanel} sb=${sb} sounds=${camp.sounds} audio=${camp.audio} reload=${camp.loadAudio}/><${DiscordPanel} sb=${sb}/><${BackupPanel} sb=${sb} camp=${camp}/><${StoragePanel} sb=${sb}/></div>
+      <div className="col"><${Feed} rolls=${rolls}/><${SoundsPanel} sb=${sb} sounds=${camp.sounds} audio=${camp.audio} reload=${camp.loadAudio}/><${DiscordPanel} sb=${sb}/>${importOps && html`<${ImportPanel} sb=${sb} me=${me} camp=${camp} chars=${chars} ops=${importOps}/>`}<${BackupPanel} sb=${sb} camp=${camp}/><${StoragePanel} sb=${sb}/></div>
     </div></div>`;
   return html`<div>
     <div className="party-head"><div><div className="eyebrow">Al tavolo</div><h2>Tavolo</h2></div></div>
@@ -6334,7 +6703,7 @@ function Main({sb, me: meReal, onSignOut}){
   /* archivio delle mappe nelle Cronache (solo master) */
   const archiveFolder = CFG.archiveFolder || ("Sessione " + ((camp.journal||[]).reduce((m,j)=>Math.max(m, j.session_no||0), 0) + 1));
   const archiveOps = {
-    addFile: async (file0, {folder, title, plane}) => {
+    addFile: async (file0, {folder, title, plane, visible, out}) => {
       const maxMb = me.isMaster ? 45 : 20;
       if (file0.size > maxMb*1024*1024) return "Immagine troppo grande: resta sotto i "+maxMb+" MB.";
       const file = await compressImage(file0);
@@ -6346,7 +6715,9 @@ function Main({sb, me: meReal, onSignOut}){
       if (up.error) return "Archivio: caricamento non riuscito: "+up.error.message;
       const th = await makeThumb(file); let thumb = null;
       if (th){ const tp = `${dir}${stamp}-mini.jpg`; const u2 = await sb.storage.from("mappe").upload(tp, th.blob, {contentType:"image/jpeg", upsert:false, cacheControl:LONG_CACHE}); if (!u2.error) thumb = tp; }
-      const {error:e} = await sb.from("map_archive").insert({folder: String(folder||archiveFolder).slice(0,60), title: String(title||"Mappa").slice(0,80), path, thumb, plane: plane||null, w: th?.w||null, h: th?.h||null, visible: true, created_by: me.id});
+      const insQ = sb.from("map_archive").insert({folder: String(folder||archiveFolder).slice(0,60), title: String(title||"Mappa").slice(0,80), path, thumb, plane: plane||null, w: th?.w||null, h: th?.h||null, visible: visible !== false, created_by: me.id});
+      const {data:ins, error:e} = out ? await insQ.select("id").maybeSingle() : await insQ;
+      if (!e && out) out.id = ins?.id || null;
       if (e){ sb.storage.from("mappe").remove([path, ...(thumb?[thumb]:[])]); return "Archivio: "+e.message+(/created_by|schema cache|relation|row-level/i.test(e.message) ? " (esegui fase12.sql e fase13.sql)" : ""); }
       await camp.loadArchive(); return ""; },
     fromUrl: async (url, opts) => { try { const r = await fetch(url); if (!r.ok) throw new Error("download "+r.status); const blob = await r.blob();
@@ -6432,7 +6803,7 @@ function Main({sb, me: meReal, onSignOut}){
           onOpen=${id=>{setBackView("gruppo"); setOpenId(id); setView("scheda");}} onCreate=${()=>create(false)} onCreateNpc=${()=>create(true)} goMap=${()=>setView("mappa")}/>`}
       ${view==="campagna" && (me.isMaster ? html`<${CampaignSettings} sb=${sb} me=${me} config=${camp.config} setConfig=${camp.setConfig}/>` : html`<p className="muted">Solo il master può cambiare le impostazioni.</p>`)}
       ${view==="cronache" && html`<${Chronicles} sb=${sb} me=${me} camp=${camp} names=${names} hoUrls=${hoUrls} archiveOps=${archiveOps} archiveFolder=${archiveFolder} onOpenHandout=${h=>setHoOpen(h)} focus=${focus} onGo=${goTo}/>`}
-      ${view==="tavolo" && html`<${TableView} sb=${sb} me=${me} chars=${chars} names=${names} camp=${camp} onFree=${onFree} act=${act} adjustHp=${adjustHp} clockOps=${clockOps} foeUrls=${portraits} onMini=${openMini} onOpen=${openFromTable} sessionOps=${sessionOps}/>`}
+      ${view==="tavolo" && html`<${TableView} sb=${sb} me=${me} chars=${chars} names=${names} camp=${camp} onFree=${onFree} act=${act} adjustHp=${adjustHp} clockOps=${clockOps} foeUrls=${portraits} onMini=${openMini} onOpen=${openFromTable} sessionOps=${sessionOps} importOps=${me.isMaster && cfgOps ? {onUpload, onUploadMaster, cfgOps, sceneOps, archiveOps} : null}/>`}
       ${view==="schede" && me.isMaster && html`<div>
         <div className="party-head"><div><div className="eyebrow">Dietro lo schermo</div><h2>Schede</h2></div><span className="spacer"></span>
           <button type="button" className="btn" onClick=${()=>create(true, "schede")} title="Nasce segreta, invisibile ai giocatori, ed entra nella sessione">+ Scheda segreta</button></div>
