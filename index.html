@@ -5926,8 +5926,12 @@ function impSection(md, re){
 const impFilesIn = s => [...String(s||"").matchAll(/(?:^|[\s`(:,;"“«])((?:…|\.\.\.)?[^\s`"“”«»()|,;:]*?\.(?:png|jpe?g|webp|gif|dd2vtt|uvtt|df2vtt))(?=$|[\s`)"”»,;.|])/gi)].map(m=>m[1]);
 /* righe della tabella degli handout: {title, text, images, variants, perChi, rivela, discord} */
 function impHandoutRows(md){
-  const sec = impSection(md, /^##[^\n]*handout[^\n]*$/im); if (!sec) return [];
-  const tb = impTables(sec).find(t => t.head.some(h => h.startsWith("titolo"))); if (!tb) return [];
+  /* la prima sezione con "handout" nel titolo (di qualsiasi livello) che contiene la tabella Titolo/Testo; altrimenti una tabella così ovunque */
+  const t = String(md||"").replace(/\r/g,""); const isHo = tb => tb.head.some(h => h.startsWith("titolo")) && tb.head.some(h => h.startsWith("testo") || h.startsWith("immagine"));
+  let tb = null;
+  for (const h of t.matchAll(/^(#{1,6})[^\n]*handout[^\n]*$/gim)){ const rest = t.slice(h.index + h[0].length);
+    const end = rest.search(new RegExp("^#{1," + h[1].length + "}\\s", "m")); tb = impTables(end < 0 ? rest : rest.slice(0, end)).find(isHo); if (tb) break; }
+  if (!tb) tb = impTables(t).find(isHo); if (!tb) return [];
   const col = (...names) => tb.head.findIndex(h => names.some(n => h.startsWith(n)));
   const cT = col("titolo"), cX = col("testo"), cI = col("immagine"), cP = col("per chi","destinatar"), cR = col("rivela","quando"), cD = col("discord");
   return tb.rows.map(r => { const img = cI >= 0 ? (r[cI]||"") : "";
@@ -6104,6 +6108,7 @@ function ImportPanel({sb, me, camp, chars, ops}){
   return html`<section className="panel">
     <div className="panel-h"><h3>Importa dalla cartella</h3></div>
     <p className="muted" style=${{margin:0,fontSize:".85rem"}}>Carica mappe, versioni del master e handout di una sessione dalla cartella della campagna sul PC (MIO → Storia → Sessione N), con i testi presi da <span className="mono">materiali-app-sessione-N.md</span>. Prima vedi l’elenco e scegli cosa caricare; gli handout arrivano come bozze.</p>
+    <p className="muted" style=${{margin:0,fontSize:".8rem"}}>Nella finestra di Windows si vedono solo le cartelle, non i file: è normale. Entra in <b>MIO</b> (o in <b>Storia</b>), premi “Seleziona cartella” e poi “Visualizza file” quando il browser chiede il permesso.</p>
     <div className="row" style=${{gap:8}}>
       ${dir && canPick && html`<button type="button" className="btn primary small" disabled=${busy} onClick=${()=>scan(dir)}>${busy ? "Leggo…" : "Sincronizza “"+dir.name+"”"}</button>`}
       <button type="button" className=${"btn small"+(dir && canPick ? "" : " primary")} disabled=${busy} onClick=${pick}>${dir && canPick ? "Cambia cartella" : "Scegli la cartella"}</button>
@@ -6234,6 +6239,7 @@ function ImportModal({sb, me, camp, chars, ops, root, sessions, onClose}){
           <button type="button" className="linkish" disabled=${locked} onClick=${()=>setItems(xs=>xs.map(x=>x.kind===k && g.includes(x) && x.status!=="senza mappa" ? {...x, on:!g.every(y=>y.on || y.status==="senza mappa")} : x))}>${g.every(y=>y.on || y.status==="senza mappa") ? "Nessuno" : "Tutti"}</button></div>
         ${g.map(row)}</div>` : null; })}
       ${nSame > 0 && html`<label className="row" style=${{gap:6,fontSize:".85rem"}}><input type="checkbox" checked=${showSame} onChange=${e=>setShowSame(e.target.checked)}/>Mostra anche quelli già caricati e non cambiati (${nSame})</label>`}
+      ${items && items.length > 0 && !nOn && !run && html`<p className="muted" style=${{margin:0,fontSize:".85rem"}}>Niente di spuntato: spunta quello che vuoi caricare (gli elementi “già nell’app” e quelli senza testo nei materiali partono non spuntati).</p>`}
       ${run && !run.active && html`<p style=${{margin:0}}><b>${okN} caricati</b>${koN ? html`<span>, <span className="err">${koN} con errori</span></span>` : ""}.</p>`}
       <div className="row" style=${{gap:8}}>
         ${nLink > 0 && !locked && html`<button type="button" className="btn small" title="Registra come già importati gli elementi che sono già nell’app (stesso nome), senza caricarli di nuovo: le prossime volte vedrai solo le novità e i file cambiati" onClick=${link}>Collega i già presenti (${nLink})</button>`}
